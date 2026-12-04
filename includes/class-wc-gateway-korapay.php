@@ -367,7 +367,7 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 	public function process_redirect_payment( $order_id ) {
 		$order        = wc_get_order( $order_id );
 		$amount       = $order->get_total();
-		$txn_ref      = 'kp_' . $order_id . '_' . time();
+		$txn_ref      = 'kp_' . $order_id . '_' . time() . wp_generate_password( 12, false, false );
 		$webhook_url  = WC()->api_request_url( 'wc_korapay_webhook' );
 		$redirect_url = WC()->api_request_url( 'wc_gateway_korapay' );
 
@@ -523,13 +523,28 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 
         // Let's proceed, first get our order details.
         $order_details = explode( '_', $txn_ref );
-        $order_id      = (int) $order_details[1];
-        $order         = wc_get_order( $order_id );
+        $order_id      = isset( $order_details[1] ) ? (int) $order_details[1] : 0;
+        $order         = $order_id ? wc_get_order( $order_id ) : false;
+
+		// The order must exist, use this gateway, and the reference must be the one we issued for it.
+		if ( ! $order
+			|| $order->get_payment_method() !== $this->id
+			|| ! hash_equals( (string) $order->get_meta( '_korapay_txn_ref' ), (string) $txn_ref )
+		) {
+			wp_safe_redirect( wc_get_page_permalink( 'cart' ) );
+			exit;
+		}
+
+		// Never change the state of an order that has already been settled.
+		if ( ! $order->has_status( array( 'pending', 'failed' ) ) ) {
+			wp_safe_redirect( $this->get_return_url( $order ) );
+			exit;
+		}
 
         $response = WC_Korapay_API::verify_transaction( $txn_ref );
-		
-        if ( is_wp_error( $response ) || false === $response['status'] ) { // An issue occured.
-			$order->update_status( 'failed', __( 'An error occurred while verifying payment on Kora.', 'woo-korapay' ) );
+
+        if ( is_wp_error( $response ) || empty( $response['status'] ) || empty( $response['data'] ) ) { 
+			$order->add_order_note( __( 'An error occurred while verifying payment on Kora.', 'woo-korapay' ) );
             wp_safe_redirect( $this->get_return_url( $order ) );
 			exit;
         }
