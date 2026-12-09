@@ -803,7 +803,16 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 
 		$korapay_response = WC_Korapay_API::verify_transaction( $event_reference );
 
-		if ( is_wp_error( $korapay_response ) || empty( $korapay_response['data']['reference'] ) ) {
+		if ( is_wp_error( $korapay_response ) ) {
+			// Only a network failure reaching Kora is worth a retry. Our own errors (invalid reference,
+			// Kora answering with an error) will not change on a retry, so they get the default 200.
+			if ( 0 !== strpos( (string) $korapay_response->get_error_code(), 'korapay_' ) ) {
+				status_header( 503 );
+			}
+			exit;
+		}
+
+		if ( empty( $korapay_response['data']['reference'] ) ) {
 			return;
 		}
 
