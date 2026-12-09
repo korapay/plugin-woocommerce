@@ -771,17 +771,18 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 	 */
 	public function process_webhook() {
 
-		$request_method   = isset( $_SERVER['REQUEST_METHOD'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) : '';
-		$signature_header = isset( $_SERVER['HTTP_X_KORAPAY_SIGNATURE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_KORAPAY_SIGNATURE'] ) ) : '';
+		$request_method    = isset( $_SERVER['REQUEST_METHOD'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) : '';
+		$korapay_signature = isset( $_SERVER['HTTP_X_KORAPAY_SIGNATURE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_KORAPAY_SIGNATURE'] ) ) : '';
+		$kora_signature    = isset( $_SERVER['HTTP_X_KORA_SIGNATURE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_KORA_SIGNATURE'] ) ) : '';
 
-		if ( '' === $signature_header || 'POST' !== strtoupper( $request_method ) ) {
+		if ( ( '' === $korapay_signature && '' === $kora_signature ) || 'POST' !== strtoupper( $request_method ) ) {
 			exit;
 		}
 
 		$json = file_get_contents( 'php://input' );
 
-		// Validate event do all at once to avoid timing attack, inspo from Tubiz :).
-		if ( ! is_string( $json ) || ! hash_equals( hash_hmac( 'sha512', $json, $this->active_secret_key ), $signature_header ) ) {
+		// Kora signs the "data" part of the webhook with HMAC-SHA256 and the secret key. See WC_Korapay_API::is_valid_webhook_signature().
+		if ( ! is_string( $json ) || ! WC_Korapay_API::is_valid_webhook_signature( $json, (string) $this->active_secret_key, $korapay_signature, $kora_signature ) ) {
 			exit;
 		}
 
@@ -803,6 +804,12 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 		$korapay_response = WC_Korapay_API::verify_transaction( $event_reference );
 
 		if ( is_wp_error( $korapay_response ) || empty( $korapay_response['data']['reference'] ) ) {
+			return;
+		}
+
+		// Only complete an order when Kora itself reports the payment as successful. The event name in the
+		// webhook body is not enough, because the order is paid on what Kora's verify call returns.
+		if ( 'success' !== strtolower( (string) ( $korapay_response['data']['status'] ?? '' ) ) ) {
 			return;
 		}
 
@@ -844,7 +851,6 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 
 			// translators: 1-3: line breaks.
 			$notice      = sprintf( __( 'Thank you for shopping with us.%1$sYour payment transaction was successful, but the amount paid is not the same as the total order amount.%2$sYour order is currently on hold.%3$sKindly contact us for more information regarding your order and payment status.', 'woo-korapay' ), '<br />', '<br />', '<br />' );
-			$notice_type = 'notice';
 
 			// Add Customer Order Note.
 			$order->add_order_note( $notice, 1 );
@@ -856,10 +862,6 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 
 			function_exists( 'wc_reduce_stock_levels' ) ? wc_reduce_stock_levels( $order_id ) : $order->reduce_order_stock();
 
-			wc_add_notice( $notice, $notice_type );
-
-			WC()->cart->empty_cart();
-
 		} else {
 
 			if ( $payment_currency !== $order_currency ) {
@@ -870,7 +872,6 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 
 				// translators: 1-3: line breaks.
 				$notice      = sprintf( __( 'Thank you for shopping with us.%1$sYour payment was successful, but the payment currency is different from the order currency.%2$sYour order is currently on-hold.%3$sKindly contact us for more information regarding your order and payment status.', 'woo-korapay' ), '<br />', '<br />', '<br />' );
-				$notice_type = 'notice';
 
 				// Add Customer Order Note.
 				$order->add_order_note( $notice, 1 );
@@ -882,16 +883,12 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 
 				function_exists( 'wc_reduce_stock_levels' ) ? wc_reduce_stock_levels( $order_id ) : $order->reduce_order_stock();
 
-				wc_add_notice( $notice, $notice_type );
-
 			} else {
 
 				$order->payment_complete( $korapay_ref );
 
 				// translators: %s: Kora transaction reference.
 				$order->add_order_note( sprintf( __( 'Payment via Kora successful (Transaction Reference: %s)', 'woo-korapay' ), $korapay_ref ) );
-
-				WC()->cart->empty_cart();
 
 				if ( $this->is_autocomplete_order_enabled( $order ) ) {
 					$order->update_status( 'completed' );
