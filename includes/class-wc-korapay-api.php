@@ -18,6 +18,13 @@ class WC_Korapay_API {
      */
     private static $api_url = 'https://api.korapay.com/merchant/api/v1/';
 
+	/**
+	 * Prefix of every reference issued for a WooCommerce order.
+	 *
+	 * @var string
+	 */
+	const REFERENCE_PREFIX = 'kpwc_';
+
     /**
      * Get the arguments for the API request.
      *
@@ -97,6 +104,49 @@ class WC_Korapay_API {
         return new \WP_Error( 'korapay_api_failed', $error_message, $data );
     }
 
+	/**
+	 * Generate a new, hard to guess reference for a WooCommerce order.
+	 *
+	 * Format: kpwc_<order id>_<unix time><12 random letters/digits>. The kpwc prefix tells WooCommerce
+	 * transactions apart from other Kora transactions, and the random part means the reference cannot
+	 * be worked out from the order number and time.
+	 *
+	 * @param int $order_id The WooCommerce order ID.
+	 * @return string
+	 */
+	public static function generate_reference( $order_id ) {
+		return self::REFERENCE_PREFIX . (int) $order_id . '_' . time() . wp_generate_password( 12, false, false );
+	}
+
+	/**
+	 * Is this an old-format reference (kp_<order id>_<unix time>, no random part)?
+	 *
+	 * Old references can be guessed from the order number and time.
+	 *
+	 * @param mixed $reference The reference to check.
+	 * @return bool
+	 */
+	public static function is_legacy_reference( $reference ) {
+		return is_string( $reference ) && 1 === preg_match( '/^kp_\d+_\d+$/D', $reference );
+	}
+
+	/**
+	 * Get the order ID out of a reference this plugin could have issued.
+	 *
+	 * Accepts kpwc_<order id>_<time><random> and the two earlier formats (kp_<order id>_<time> and
+	 * kp_<order id>_<time><random>), so payments started before an update still complete.
+	 *
+	 * @param mixed $reference The reference to parse.
+	 * @return int|false The order ID, or false if the reference is not one of ours.
+	 */
+	public static function parse_reference( $reference ) {
+		if ( is_string( $reference ) && 1 === preg_match( '/^kp(?:wc)?_(\d+)_[A-Za-z0-9]+$/D', $reference, $matches ) ) {
+			return (int) $matches[1];
+		}
+
+		return false;
+	}
+
     /**
      * Verify a transaction with the Korapay API.
      *
@@ -104,7 +154,12 @@ class WC_Korapay_API {
      * @return array|WP_Error The response from the Korapay API or a WP_Error on failure.
      */
     public static function verify_transaction( $transaction_id ) {
-        $endpoint = 'charges/' . $transaction_id;
+		// Only references this plugin could have issued go to the API, and whatever goes into the URL is encoded.
+		if ( false === self::parse_reference( $transaction_id ) ) {
+			return new \WP_Error( 'korapay_invalid_reference', __( 'Invalid transaction reference.', 'woo-korapay' ) );
+		}
+
+		$endpoint = 'charges/' . rawurlencode( $transaction_id );
         $response = self::send_request( $endpoint, array(), 'GET' );
 
         return $response;
