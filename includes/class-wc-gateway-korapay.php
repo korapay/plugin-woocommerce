@@ -575,7 +575,7 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 			exit;
         } else {
             if ( in_array( $order->get_status(), array( 'processing', 'completed', 'on-hold' ) ) ) {
-                wp_safe_redirect( $this->get_return_url( $order ) );
+                wp_safe_redirect( $this->get_safe_redirect_url( $order, $txn_ref, $this->get_return_url( $order ) ) );
                 exit;
             }
 
