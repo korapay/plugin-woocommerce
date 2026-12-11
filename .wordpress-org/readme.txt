@@ -5,7 +5,7 @@ Requires at least: 6.0
 Tested up to: 7.0
 WC requires at least: 7.0.0
 WC tested up to: 9.3.0
-Stable tag: 1.2.0
+Stable tag: 1.2.1
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -87,6 +87,9 @@ Please make sure that you’ve enabled Kora in the WooCommerce settings and corr
    ![Order Screenshot Placeholder](https://via.placeholder.com/800x400)
 
 == Upgrade Notice ==
+
+= 1.2.1 =
+* Security hardening of the payment return flow and webhook handling. Update recommended.
 
 = 1.2.0 =
 * Stop restricting checkout to a fixed payment-channel list; all channels enabled on the merchant's Kora account are now available.

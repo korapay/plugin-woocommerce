@@ -367,7 +367,7 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 	public function process_redirect_payment( $order_id ) {
 		$order        = wc_get_order( $order_id );
 		$amount       = $order->get_total();
-		$txn_ref      = 'kp_' . $order_id . '_' . time() . wp_generate_password( 12, false, false );
+		$txn_ref      = WC_Korapay_API::generate_reference( $order_id );
 		$webhook_url  = WC()->api_request_url( 'wc_korapay_webhook' );
 		$redirect_url = WC()->api_request_url( 'wc_gateway_korapay' );
 
@@ -430,6 +430,10 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
             'customer'           => array(
                 'email' => $order->get_billing_email(),
                 'name'  => $order->get_billing_first_name() . ' ' . $order->get_billing_last_name(),
+			),
+			// Kora allows up to 5 metadata keys; values must be numbers, booleans or strings of 50 characters or fewer.
+			'metadata'           => array(
+				'source' => 'woocommerce',
             ),
 			/*'metadata'           => array( // Once length exceeds 50 Chars, causes issues.
                 'meta_order_id'      => $order_id,
@@ -521,40 +525,57 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
             exit;
         }
 
-        // Let's proceed, first get our order details.
-        $order_details = explode( '_', $txn_ref );
-        $order_id      = isset( $order_details[1] ) ? (int) $order_details[1] : 0;
-        $order         = $order_id ? wc_get_order( $order_id ) : false;
+		// Only act on a reference this store issued for one of its own Kora orders.
+		$order = $this->get_order_by_reference( $txn_ref );
 
-		// The order must exist, use this gateway, and the reference must be the one we issued for it.
-		if ( ! $order
-			|| $order->get_payment_method() !== $this->id
-			|| ! hash_equals( (string) $order->get_meta( '_korapay_txn_ref' ), (string) $txn_ref )
-		) {
+		if ( ! $order ) {
 			wp_safe_redirect( wc_get_page_permalink( 'cart' ) );
 			exit;
 		}
 
+		$order_id = $order->get_id();
+
 		// Never change the state of an order that has already been settled.
 		if ( ! $order->has_status( array( 'pending', 'failed' ) ) ) {
-			wp_safe_redirect( $this->get_return_url( $order ) );
+			wp_safe_redirect( $this->get_safe_redirect_url( $order, $txn_ref, $this->get_return_url( $order ) ) );
 			exit;
 		}
 
         $response = WC_Korapay_API::verify_transaction( $txn_ref );
 
-        if ( is_wp_error( $response ) || empty( $response['status'] ) || empty( $response['data'] ) ) { 
+		// No usable answer from Kora. "Not found" or "unreachable" is not proof the payment failed, so leave the order alone.
+		if ( is_wp_error( $response ) || empty( $response['status'] ) || empty( $response['data']['status'] ) ) {
 			$order->add_order_note( __( 'An error occurred while verifying payment on Kora.', 'woo-korapay' ) );
-            wp_safe_redirect( $this->get_return_url( $order ) );
+			wc_add_notice( __( 'We could not confirm your payment yet. If you were charged, your order will update shortly.', 'woo-korapay' ), 'notice' );
+			wp_safe_redirect( $this->get_safe_redirect_url( $order, $txn_ref, $this->get_return_url( $order ) ) );
 			exit;
         }
 
-        if ( 'success' !== $response['data']['status'] ) {
-            // Note: gives an overview status of the transaction ie. was the payment made successfully or not. It can be success, pending, processing, expired or failed.
-            $order->update_status( 'failed', __( 'Payment was declined by Kora.', 'woo-korapay' ) );
+		// Overview status of the transaction. It can be success, pending, processing, expired or failed.
+		$kora_status = strtolower( (string) $response['data']['status'] );
+
+		if ( 'success' !== $kora_status ) {
+			if ( in_array( $kora_status, array( 'failed', 'expired' ), true ) ) {
+				// Kora itself says this payment did not go through.
+				if ( $order->has_status( 'pending' ) ) {
+					// translators: %s: Kora transaction status.
+					$order->update_status( 'failed', sprintf( __( 'Payment was not completed on Kora (status: %s).', 'woo-korapay' ), $kora_status ) );
+				}
+
+				wc_add_notice( __( 'Your payment was not successful. Please try again.', 'woo-korapay' ), 'error' );
+				wp_safe_redirect( $this->get_safe_redirect_url( $order, $txn_ref, $order->get_checkout_payment_url() ) );
+				exit;
+			}
+
+			// Still pending or processing (or a status we do not know): wait, do not change the order.
+			// translators: %s: Kora transaction status.
+			$order->add_order_note( sprintf( __( 'Kora reports this payment as "%s". The order was left unchanged.', 'woo-korapay' ), $kora_status ) );
+			wc_add_notice( __( 'Your payment is still being processed. We will update your order once it is confirmed.', 'woo-korapay' ), 'notice' );
+			wp_safe_redirect( $this->get_safe_redirect_url( $order, $txn_ref, $this->get_return_url( $order ) ) );
+			exit;
         } else {
             if ( in_array( $order->get_status(), array( 'processing', 'completed', 'on-hold' ) ) ) {
-                wp_safe_redirect( $this->get_return_url( $order ) );
+                wp_safe_redirect( $this->get_safe_redirect_url( $order, $txn_ref, $this->get_return_url( $order ) ) );
                 exit;
             }
 
@@ -654,7 +675,7 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
             WC()->cart->empty_cart();
         }
 
-        wp_safe_redirect( $this->get_return_url( $order ) );
+		wp_safe_redirect( $this->get_safe_redirect_url( $order, $txn_ref, $this->get_return_url( $order ) ) );
         exit;
     }
 
@@ -750,17 +771,18 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 	 */
 	public function process_webhook() {
 
-		$request_method   = isset( $_SERVER['REQUEST_METHOD'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) : '';
-		$signature_header = isset( $_SERVER['HTTP_X_KORAPAY_SIGNATURE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_KORAPAY_SIGNATURE'] ) ) : '';
+		$request_method    = isset( $_SERVER['REQUEST_METHOD'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) : '';
+		$korapay_signature = isset( $_SERVER['HTTP_X_KORAPAY_SIGNATURE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_KORAPAY_SIGNATURE'] ) ) : '';
+		$kora_signature    = isset( $_SERVER['HTTP_X_KORA_SIGNATURE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_KORA_SIGNATURE'] ) ) : '';
 
-		if ( '' === $signature_header || 'POST' !== strtoupper( $request_method ) ) {
+		if ( ( '' === $korapay_signature && '' === $kora_signature ) || 'POST' !== strtoupper( $request_method ) ) {
 			exit;
 		}
 
 		$json = file_get_contents( 'php://input' );
 
-		// Validate event do all at once to avoid timing attack, inspo from Tubiz :).
-		if ( ! is_string( $json ) || ! hash_equals( hash_hmac( 'sha512', $json, $this->active_secret_key ), $signature_header ) ) {
+		// Kora signs the "data" part of the webhook with HMAC-SHA256 and the secret key. See WC_Korapay_API::is_valid_webhook_signature().
+		if ( ! is_string( $json ) || ! WC_Korapay_API::is_valid_webhook_signature( $json, (string) $this->active_secret_key, $korapay_signature, $kora_signature ) ) {
 			exit;
 		}
 
@@ -781,25 +803,33 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 
 		$korapay_response = WC_Korapay_API::verify_transaction( $event_reference );
 
-		if ( false === $korapay_response ) {
+		if ( is_wp_error( $korapay_response ) ) {
+			// Only a network failure reaching Kora is worth a retry. Our own errors (invalid reference,
+			// Kora answering with an error) will not change on a retry, so they get the default 200.
+			if ( 0 !== strpos( (string) $korapay_response->get_error_code(), 'korapay_' ) ) {
+				status_header( 503 );
+			}
+			exit;
+		}
+
+		if ( empty( $korapay_response['data']['reference'] ) ) {
 			return;
 		}
 
-		$order_details = explode( '_', $korapay_response['data']['reference'] );
+		// Only complete an order when Kora itself reports the payment as successful. The event name in the
+		// webhook body is not enough, because the order is paid on what Kora's verify call returns.
+		if ( 'success' !== strtolower( (string) ( $korapay_response['data']['status'] ?? '' ) ) ) {
+			return;
+		}
 
-		$order_id = (int) $order_details[1];
-
-		$order = wc_get_order( $order_id );
+		// Only act on a reference this store issued for one of its own Kora orders.
+		$order = $this->get_order_by_reference( $korapay_response['data']['reference'] );
 
 		if ( ! $order ) {
 			return;
 		}
 
-		$korapay_txn_ref = $order->get_meta( '_korapay_txn_ref' );
-
-		if ( $korapay_response['data']['reference'] != $korapay_txn_ref ) {
-			exit;
-		}
+		$order_id = $order->get_id();
 
 		http_response_code( 200 );
 
@@ -830,7 +860,6 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 
 			// translators: 1-3: line breaks.
 			$notice      = sprintf( __( 'Thank you for shopping with us.%1$sYour payment transaction was successful, but the amount paid is not the same as the total order amount.%2$sYour order is currently on hold.%3$sKindly contact us for more information regarding your order and payment status.', 'woo-korapay' ), '<br />', '<br />', '<br />' );
-			$notice_type = 'notice';
 
 			// Add Customer Order Note.
 			$order->add_order_note( $notice, 1 );
@@ -842,10 +871,6 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 
 			function_exists( 'wc_reduce_stock_levels' ) ? wc_reduce_stock_levels( $order_id ) : $order->reduce_order_stock();
 
-			wc_add_notice( $notice, $notice_type );
-
-			WC()->cart->empty_cart();
-
 		} else {
 
 			if ( $payment_currency !== $order_currency ) {
@@ -856,7 +881,6 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 
 				// translators: 1-3: line breaks.
 				$notice      = sprintf( __( 'Thank you for shopping with us.%1$sYour payment was successful, but the payment currency is different from the order currency.%2$sYour order is currently on-hold.%3$sKindly contact us for more information regarding your order and payment status.', 'woo-korapay' ), '<br />', '<br />', '<br />' );
-				$notice_type = 'notice';
 
 				// Add Customer Order Note.
 				$order->add_order_note( $notice, 1 );
@@ -868,16 +892,12 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 
 				function_exists( 'wc_reduce_stock_levels' ) ? wc_reduce_stock_levels( $order_id ) : $order->reduce_order_stock();
 
-				wc_add_notice( $notice, $notice_type );
-
 			} else {
 
 				$order->payment_complete( $korapay_ref );
 
 				// translators: %s: Kora transaction reference.
 				$order->add_order_note( sprintf( __( 'Payment via Kora successful (Transaction Reference: %s)', 'woo-korapay' ), $korapay_ref ) );
-
-				WC()->cart->empty_cart();
 
 				if ( $this->is_autocomplete_order_enabled( $order ) ) {
 					$order->update_status( 'completed' );
@@ -907,6 +927,59 @@ class WC_Gateway_Korapay extends \WC_Payment_Gateway {
 		}
 
 		return false;
+	}
+
+	/**
+	 * Find the order a Kora reference was issued for.
+	 *
+	 * Returns false unless the reference is well formed, belongs to an order paid through this
+	 * gateway, and is the reference this store issued for that order.
+	 *
+	 * @param string $txn_ref Kora transaction reference.
+	 * @return \WC_Order|false
+	 */
+	protected function get_order_by_reference( $txn_ref ) {
+		$order_id = WC_Korapay_API::parse_reference( $txn_ref );
+
+		if ( false === $order_id ) {
+			return false;
+		}
+
+		$order = wc_get_order( $order_id );
+
+		if ( ! $order instanceof \WC_Order || $this->id !== $order->get_payment_method() ) {
+			return false;
+		}
+
+		$issued_ref = (string) $order->get_meta( '_korapay_txn_ref' );
+
+		if ( '' !== $issued_ref && hash_equals( $issued_ref, $txn_ref ) ) {
+			return $order;
+		}
+
+		return false;
+	}
+
+	/**
+	 * Where to send the customer once the return from Kora has been handled.
+	 *
+	 * Old-format references can be guessed, so they must never lead to a URL that contains the order
+	 * key. Only the order's own logged-in customer is sent there; anyone else lands on the cart.
+	 *
+	 * @param \WC_Order $order      The order.
+	 * @param string    $txn_ref    The reference the customer came back with.
+	 * @param string    $target_url The URL we would normally redirect to.
+	 * @return string
+	 */
+	protected function get_safe_redirect_url( $order, $txn_ref, $target_url ) {
+		if ( WC_Korapay_API::is_legacy_reference( $txn_ref )
+			&& ! ( is_user_logged_in() && (int) $order->get_customer_id() === get_current_user_id() ) ) {
+			wc_add_notice( __( 'Please check your email for the status of your order.', 'woo-korapay' ), 'notice' );
+
+			return wc_get_page_permalink( 'cart' );
+		}
+
+		return $target_url;
 	}
 
 }

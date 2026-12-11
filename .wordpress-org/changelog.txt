@@ -1,5 +1,10 @@
 === Kora Payment Gateway for WooCommerce ===
 
+2026.12.09 - version 1.2.1
+* Security: harden payment return handling so an order is only updated for a payment Kora has verified, and order links are no longer exposed to other visitors. Thanks to kta1kri for reporting this.
+* Security: new transaction references are hard to guess, and references are validated before they are sent to Kora.
+* Fix: Kora payment webhooks are now verified correctly and can complete an order safely if the customer never returns to the store.
+
 2026.08.03 - version 1.2.0
 * Stop restricting checkout to a fixed payment-channel list; all channels enabled on the merchant's Kora account are now available.
 * Expand supported store currencies to EGP, XAF, XOF, and TZS.
